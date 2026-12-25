@@ -617,8 +617,8 @@ class MemorySample:
     rss_bytes: int
     processes: int
     source: str
-    # The tree had more processes than were read: the figure is a lower bound,
-    # and the pool treats the worker as over its limit.
+    # The sample could not account for the whole tree. The pool treats the
+    # worker as over its limit when accounting remains incomplete.
     truncated: bool = False
 
 
@@ -630,7 +630,7 @@ class _ProcOverflow(OSError):
 
 
 class _ProcessTreeChanged(Exception):
-    """A missing proc record, changed identity or changed membership interrupted the sample."""
+    """Process churn or an ambiguous proc read interrupted the sample."""
 
 
 # What one /proc file of a worker's process may cost before it counts as unreadable. A worker
@@ -661,7 +661,16 @@ class SampleBudget:
     clock only. Callers stop and report an incomplete result when they are told no.
     """
 
-    __slots__ = ("deadline", "entries", "nbytes", "kept", "exhausted", "_ticks")
+    __slots__ = (
+        "deadline",
+        "entries",
+        "nbytes",
+        "kept",
+        "exhausted",
+        "exhausted_by",
+        "memory_issue",
+        "_ticks",
+    )
 
     def __init__(
         self,
@@ -675,7 +684,16 @@ class SampleBudget:
         self.nbytes = nbytes
         self.kept = kept
         self.exhausted = False
+        self.exhausted_by: str | None = None
+        self.memory_issue: str | None = None
         self._ticks = 0
+
+    def note_memory_issue(
+        self, stage: str, pid: int, error: OSError | None = None
+    ) -> None:
+        if self.memory_issue is None:
+            suffix = f", errno={error.errno}" if error is not None else ""
+            self.memory_issue = f"{stage} (pid={pid}{suffix})"
 
     def expired(self) -> bool:
         if (
@@ -684,6 +702,7 @@ class SampleBudget:
             and time.monotonic() > self.deadline
         ):
             self.exhausted = True
+            self.exhausted_by = "time"
         return self.exhausted
 
     def spend(self, entries: int = 1, nbytes: int = 0) -> bool:
@@ -694,6 +713,7 @@ class SampleBudget:
         self._ticks += 1
         if self.entries < 0 or self.nbytes < 0:
             self.exhausted = True
+            self.exhausted_by = "entries" if self.entries < 0 else "bytes"
         elif self._ticks % 64 == 0:
             self.expired()
         return not self.exhausted
@@ -704,6 +724,7 @@ class SampleBudget:
         self.kept -= count
         if self.kept < 0:
             self.exhausted = True
+            self.exhausted_by = "kept records"
         return not self.exhausted
 
 
@@ -887,11 +908,15 @@ def _process_tree(
         kids, partial = _children_of(current, budget)
         if partial:
             incomplete = True
+            if budget is not None:
+                budget.note_memory_issue("incomplete children listing", current)
         if kids is None:
             if fallback is None:
                 fallback, complete = _parent_map(budget=budget)
                 if not complete:
                     incomplete = True
+                    if budget is not None:
+                        budget.note_memory_issue("incomplete /proc parent scan", root)
             kids = fallback.get(current, [])
         for kid in kids:
             if kid in seen:
@@ -904,11 +929,12 @@ def _process_tree(
                     parents[kid] = current
             else:
                 incomplete = True
+                if budget is not None:
+                    budget.note_memory_issue("process count limit", root)
     return seen, incomplete
 
 
-def _proc_identity(pid: int, budget: SampleBudget) -> tuple[int, int]:
-    """The current parent and start time of a PID from one bounded read of its stat record."""
+def _proc_stat(pid: int, budget: SampleBudget) -> list[bytes]:
     path = "/proc/%d/stat" % pid
     if budget.expired():
         raise _ProcOverflow(path)
@@ -916,18 +942,49 @@ def _proc_identity(pid: int, budget: SampleBudget) -> tuple[int, int]:
         data = handle.read(PROC_LINE_LIMIT + 1)
     if len(data) > PROC_LINE_LIMIT or not budget.spend(1, len(data)):
         raise _ProcOverflow(path)
+    _, separator, fields = data.rpartition(b")")
+    if not separator:
+        raise OSError("invalid process stat record")
+    return fields.split()
+
+
+def _proc_identity(pid: int, budget: SampleBudget) -> tuple[int, int]:
+    """The current parent and start time of a PID from one bounded read of its stat record."""
+    fields = _proc_stat(pid, budget)
     try:
-        fields = data.rsplit(b")", 1)[1].split()
         return int(fields[1]), int(fields[19])
     except (ValueError, IndexError) as error:
-        raise OSError("invalid process stat record: %s" % path) from error
+        raise OSError("invalid process stat record") from error
 
 
 def _descendant_identity(pid: int, budget: SampleBudget) -> tuple[int, int]:
     try:
         return _proc_identity(pid, budget)
     except (FileNotFoundError, ProcessLookupError) as error:
-        raise _ProcessTreeChanged from error
+        raise _ProcessTreeChanged(f"descendant stat disappeared (pid={pid})") from error
+
+
+def _proc_group_exited(pid: int, budget: SampleBudget) -> bool:
+    """A zombie or dead leader whose thread group has no other tasks."""
+    try:
+        fields = _proc_stat(pid, budget)
+        return fields[0] in (b"Z", b"X") and fields[17] == b"1"
+    except (FileNotFoundError, ProcessLookupError) as error:
+        raise _ProcessTreeChanged(
+            f"process exited during stat read (pid={pid})"
+        ) from error
+    except IndexError as error:
+        raise OSError("invalid process stat record") from error
+
+
+def _memory_read_issue(
+    budget: SampleBudget, stage: str, pid: int, error: OSError, *, retry: bool
+) -> None:
+    if retry:
+        raise _ProcessTreeChanged(
+            f"{stage} (pid={pid}, errno={error.errno})"
+        ) from error
+    budget.note_memory_issue(stage, pid, error)
 
 
 def read_process_tree_memory(
@@ -953,7 +1010,8 @@ def read_process_tree_memory(
     worker. ``skip_fds`` names processes whose descriptor directory is not read (the
     pool's own non-dumpable launcher, which hides it from its own user by design).
 
-    A descendant can exit or be reparented while the tree is being read. Discard that snapshot
+    A descendant can exit or be reparented while the tree is being read. An exiting process can
+    deny access to its descriptors before its PID disappears. Discard an interrupted snapshot
     and walk the live root once more, using the same ``budget`` (made here when none is given).
     When the allowance runs out the sample is ``truncated``. ``expected_start`` is the root's
     start time from spawn, when the caller has it.
@@ -962,24 +1020,37 @@ def read_process_tree_memory(
         return None
     if budget is None:
         budget = SampleBudget()
+    interrupted = None
     try:
         _, root_start = _proc_identity(pid, budget)
         if expected_start is not None and root_start != expected_start:
             return None  # the original root is gone
         for attempt in range(2):
+            budget.memory_issue = None
             if attempt and _proc_identity(pid, budget)[1] != root_start:
                 return None  # the original root is gone
             try:
-                return _read_process_tree_memory_once(
+                sample = _read_process_tree_memory_once(
                     pid, root_start, max_processes, skip_fds, budget
                 )
-            except _ProcessTreeChanged:
+            except _ProcessTreeChanged as error:
+                interrupted = budget.memory_issue = str(error)
                 if budget.expired():
                     break
+            else:
+                if interrupted and sample is not None and not sample.truncated:
+                    logger.debug(
+                        "Worker memory sample recovered on retry (pid=%d): %s",
+                        pid,
+                        interrupted,
+                    )
+                return sample
     except (FileNotFoundError, ProcessLookupError):
         return None  # only the root's reads can raise these here
-    except OSError:
-        pass  # unreadable identity or exhausted allowance
+    except _ProcOverflow:
+        budget.note_memory_issue("/proc record limit", pid)
+    except OSError as error:
+        budget.note_memory_issue("unreadable process stat", pid, error)
     return MemorySample(
         bytes=0, rss_bytes=0, processes=0, source="error", truncated=True
     )
@@ -996,13 +1067,14 @@ def _read_process_tree_memory_once(
             raise _ProcOverflow("process identities")
         identity = _descendant_identity(member, budget)
         if identity[0] != parents[member]:
-            raise _ProcessTreeChanged
+            raise _ProcessTreeChanged(f"descendant was reparented (pid={member})")
         identities[member] = identity
 
     total = 0
     rss_total = 0
     counted = 0
     source = "smaps_rollup"
+    exited = set()
     for member in members:
         if budget.exhausted:
             truncated = True
@@ -1017,26 +1089,43 @@ def _read_process_tree_memory_once(
                 raise OSError("no memory figure")
         except OSError:
             # No smaps_rollup (an older kernel, or none for this process) says
-            # nothing about the process being gone: ask status. Only a process
-            # whose own /proc entry has vanished is not part of the tree any more.
+            # nothing about the process being gone: ask status.
             try:
                 values = _read_kb("/proc/%d/status" % member, "VmRSS", budget=budget)
-            except (FileNotFoundError, ProcessLookupError) as error:
-                raise _ProcessTreeChanged from error
-            except OSError:
+            except OSError as error:
                 # A live process whose status cannot be read makes the sample incomplete.
+                _memory_read_issue(
+                    budget,
+                    "unreadable /proc status",
+                    member,
+                    error,
+                    retry=isinstance(
+                        error, (FileNotFoundError, ProcessLookupError, PermissionError)
+                    ),
+                )
                 truncated = True
                 continue
             used = rss = values.get("VmRSS")
             if used is None:
-                # A zombie or a kernel thread has no memory to count.
+                # Linux drops the address space before it closes descriptors. Only a fully
+                # exited thread group is safe to skip, and its children still belong in the walk.
+                if not _proc_group_exited(member, budget):
+                    raise _ProcessTreeChanged(
+                        f"process has no memory figure (pid={member})"
+                    )
+                if not budget.keep():
+                    raise _ProcOverflow("exited processes")
+                exited.add(member)
                 continue
             source = "status"
         total += used
         rss_total += rss
         counted += 1
     held, held_incomplete = memfd_usage(
-        members, skip_fds, budget, retry_interrupted=True
+        members,
+        exited.union(skip_fds) if exited else skip_fds,
+        budget,
+        retry_interrupted=True,
     )
     if held:
         total += held
@@ -1047,14 +1136,17 @@ def _read_process_tree_memory_once(
     if not truncated and not budget.expired():
         confirmed, truncated = _process_tree(pid, max_processes, budget)
         if not truncated and sorted(confirmed) != sorted(members):
-            raise _ProcessTreeChanged
+            raise _ProcessTreeChanged(f"process tree membership changed (pid={pid})")
     # Verify the same process identities after the memory and descriptor walks. A PID reused
     # between those walks must not contribute a stranger's readings or replace a vanished child.
     if _proc_identity(pid, budget)[1] != root_start:
         return None
     for member, identity in identities.items():
         if _descendant_identity(member, budget) != identity:
-            raise _ProcessTreeChanged
+            raise _ProcessTreeChanged(f"descendant identity changed (pid={member})")
+    for member in exited:
+        if not _proc_group_exited(member, budget):
+            raise _ProcessTreeChanged(f"skipped process is still live (pid={member})")
     truncated = budget.expired() or truncated
     if not counted:
         # Nothing readable. If nothing was seen at all the process is gone; if
@@ -1464,9 +1556,9 @@ def memfd_usage(
 
     Everything read is charged to ``budget`` (the sweep's shared allowance; one is made when none
     is given), and so is every record the pass keeps in its sets and dicts. When it runs out the
-    result is incomplete, as for an unreadable file. In a tree sample (`retry_interrupted`), a
-    missing descriptor directory or maps file asks for a fresh walk of the tree. Individual
-    descriptor links can also disappear when a still-running process closes a descriptor.
+    result is incomplete. In a tree sample (`retry_interrupted`), a missing or denied descriptor
+    directory or maps file asks for a fresh walk of the tree. Individual descriptor links can
+    also disappear when a still-running process closes a descriptor.
     """
     if budget is None:
         budget = SampleBudget()
@@ -1487,13 +1579,23 @@ def memfd_usage(
             descriptors = os.listdir(directory)
             if len(descriptors) > PROC_MAX_ENTRIES:
                 incomplete = True
+                budget.note_memory_issue("descriptor count limit", pid)
                 descriptors = descriptors[:PROC_MAX_ENTRIES]
         except (FileNotFoundError, ProcessLookupError) as error:
             if retry_interrupted:
-                raise _ProcessTreeChanged from error
+                _memory_read_issue(
+                    budget, "missing /proc fd directory", pid, error, retry=True
+                )
             continue
-        except OSError:
+        except OSError as error:
             incomplete = True
+            _memory_read_issue(
+                budget,
+                "unreadable /proc fd directory",
+                pid,
+                error,
+                retry=retry_interrupted and isinstance(error, PermissionError),
+            )
             continue
         for name in descriptors:
             if not budget.spend():
@@ -1503,8 +1605,15 @@ def memfd_usage(
                 target = os.readlink(link)
             except (FileNotFoundError, ProcessLookupError):
                 continue
-            except OSError:
+            except OSError as error:
                 incomplete = True
+                _memory_read_issue(
+                    budget,
+                    "unreadable /proc fd link",
+                    pid,
+                    error,
+                    retry=retry_interrupted and isinstance(error, PermissionError),
+                )
                 continue
             if not _holds_memory(target):
                 continue
@@ -1512,8 +1621,15 @@ def memfd_usage(
                 info = os.stat(link)
             except (FileNotFoundError, ProcessLookupError):
                 continue
-            except OSError:
+            except OSError as error:
                 incomplete = True
+                _memory_read_issue(
+                    budget,
+                    "unreadable memory-backed fd stat",
+                    pid,
+                    error,
+                    retry=retry_interrupted and isinstance(error, PermissionError),
+                )
                 continue
             if not stat.S_ISREG(info.st_mode):
                 continue
@@ -1550,11 +1666,20 @@ def memfd_usage(
                 break
             except (FileNotFoundError, ProcessLookupError) as error:
                 if retry_interrupted:
-                    raise _ProcessTreeChanged from error
+                    _memory_read_issue(
+                        budget, "missing /proc maps", pid, error, retry=True
+                    )
                 break
-            except OSError:
+            except OSError as error:
                 # Too big, or the sweep's allowance ran out: unread mappings are unknown.
                 incomplete = True
+                _memory_read_issue(
+                    budget,
+                    "unreadable /proc maps",
+                    pid,
+                    error,
+                    retry=retry_interrupted and isinstance(error, PermissionError),
+                )
                 if budget.exhausted:
                     return total, True
                 break
@@ -1566,6 +1691,7 @@ def memfd_usage(
                 # to. Unmap all but a page of a big one and the rest stays allocated with
                 # no mapping to show it, and nothing unprivileged says how big the object is.
                 incomplete = True
+                budget.note_memory_issue("unaccountable shared anonymous mapping", pid)
                 continue
             if not (_holds_memory(path) or path.startswith("/SYSV")):
                 continue
@@ -1573,6 +1699,7 @@ def memfd_usage(
                 inode = int(parts[4])
             except ValueError:
                 incomplete = True
+                budget.note_memory_issue("invalid memory mapping inode", pid)
                 continue
             if (path, inode) in measured:
                 continue
@@ -1601,13 +1728,16 @@ def memfd_usage(
                 total += _allocated(info)
         if budget.exhausted:
             return total, True
-    for wanted in unmatched.values():
+    for pid, wanted in unmatched.items():
         if any(
             (path, inode) not in measured
             for path, inodes in wanted.items()
             for inode in inodes
         ):
             incomplete = True
+            budget.note_memory_issue(
+                "shared mapping without a measurable descriptor", pid
+            )
     return total, incomplete
 
 
@@ -3836,6 +3966,8 @@ class WorkerPool:
             return
         try:
             if self._memory_reader is read_process_tree_memory:
+                if budget is None:
+                    budget = self._new_budget()
                 skip = {process.pid} if isinstance(process, LauncherProcess) else ()
                 start_mark = getattr(process, "_started_mark", None) or getattr(
                     session, "_process_mark", None
@@ -3843,13 +3975,15 @@ class WorkerPool:
                 sample = read_process_tree_memory(
                     process.pid,
                     skip_fds=skip,
-                    budget=budget if budget is not None else self._new_budget(),
+                    budget=budget,
                     expected_start=None if start_mark is None else int(start_mark),
                 )
             else:
                 sample = self._memory_reader(process.pid)
-        except Exception:
+        except Exception as error:
             # A reading that failed is not a reading of zero.
+            if budget is not None:
+                budget.note_memory_issue(type(error).__name__, process.pid)
             sample = MemorySample(
                 bytes=0, rss_bytes=0, processes=0, source="error", truncated=True
             )
@@ -3874,6 +4008,18 @@ class WorkerPool:
                         sample.bytes, slot.definition.memory_limit() + 1
                     )
                 slot.peak_bytes = max(slot.peak_bytes, slot.memory_bytes)
+        if sample is not None and sample.truncated:
+            logger.warning(
+                "Incomplete worker memory sample (worker=%r, pid=%d, enforcement=%s, "
+                "measured_bytes=%d, processes=%d, issue=%s, budget_exhausted_by=%s)",
+                slot.definition.count_key,
+                process.pid,
+                getattr(process, "enforcement", "plain"),
+                sample.bytes,
+                sample.processes,
+                (budget.memory_issue if budget is not None else None) or sample.source,
+                budget.exhausted_by if budget is not None else None,
+            )
 
     @staticmethod
     def _being_ended(slot) -> bool:

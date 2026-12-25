@@ -6,6 +6,7 @@ Everything runs against the scriptable fake worker. Time-dependent policy
 tests that need the live sampler thread say so.
 """
 
+import errno
 import json
 import logging
 import os
@@ -2206,6 +2207,150 @@ def test_an_interrupted_proc_read_of_a_live_child_is_retried_once(
     assert attempts == 2
     assert sleeper.poll() is None
     assert sample is not None and sample.truncated is persistent
+
+
+def _write_proc_stat(process, parent, *, state="S", threads=1):
+    # The relevant stat fields are state (3), parent (4), thread count (20)
+    # and start time (22). Give each PID a stable, distinct start time.
+    fields = ["0"] * 20
+    fields[0] = state
+    fields[1] = str(parent)
+    fields[17] = str(threads)
+    fields[19] = process.name
+    (process / "stat").write_text(f"{process.name} (worker) {' '.join(fields)}\n")
+
+
+@pytest.fixture
+def memory_proc_tree(tmp_path, monkeypatch):
+    """A portable /proc snapshot with a worker and one child."""
+    root = tmp_path / "100"
+    child = tmp_path / "200"
+    for process, parent, pss, rss in ((root, 1, 10, 15), (child, 100, 20, 30)):
+        (process / "fd").mkdir(parents=True)
+        (process / "smaps_rollup").write_text(f"Pss: {pss} kB\nRss: {rss} kB\n")
+        (process / "maps").touch()
+        _write_proc_stat(process, parent)
+
+    def proc_path(path):
+        if isinstance(path, str) and path.startswith("/proc/"):
+            return tmp_path / path.removeprefix("/proc/")
+        return path
+
+    real_open, real_listdir, real_isdir = open, os.listdir, os.path.isdir
+    monkeypatch.setattr(
+        pool_module,
+        "open",
+        lambda path, *args, **kwargs: real_open(proc_path(path), *args, **kwargs),
+        raising=False,
+    )
+    monkeypatch.setattr(os, "listdir", lambda path: real_listdir(proc_path(path)))
+    monkeypatch.setattr(
+        os.path, "isdir", lambda path: path == "/proc/self" or real_isdir(path)
+    )
+    monkeypatch.setattr(
+        pool_module,
+        "_children_of",
+        lambda pid, budget: ([200] if pid == 100 else [], False),
+    )
+    return root, child
+
+
+@pytest.mark.parametrize("persistent", [False, True], ids=["clears", "persists"])
+@pytest.mark.parametrize(
+    "record, owner, reader", [("fd", os, "listdir"), ("maps", pool_module, "open")]
+)
+def test_a_permission_denied_memory_read_gets_one_retry(
+    memory_proc_tree, monkeypatch, caplog, record, owner, reader, persistent
+):
+    root, child = memory_proc_tree
+    path = f"/proc/{child.name}/{record}"
+    read = getattr(owner, reader)
+    attempts = 0
+
+    def denied_once_or_persistently(name, *args, **kwargs):
+        nonlocal attempts
+        if name == path:
+            attempts += 1
+            if attempts == 1 or persistent:
+                raise PermissionError(errno.EACCES, "Permission denied", name)
+        return read(name, *args, **kwargs)
+
+    monkeypatch.setattr(owner, reader, denied_once_or_persistently)
+    budget = pool_module.SampleBudget(seconds=None)
+    with caplog.at_level(logging.DEBUG, logger=pool_module.__name__):
+        sample = read_process_tree_memory(int(root.name), budget=budget)
+
+    assert attempts == 2
+    assert sample is not None and sample.truncated is persistent
+    assert ("Worker memory sample recovered on retry" in caplog.text) == (
+        not persistent
+    )
+    if persistent:
+        assert budget.memory_issue is not None
+        assert f"pid={child.name}, errno={errno.EACCES}" in budget.memory_issue
+    else:
+        assert sample == MemorySample(30 * 1024, 45 * 1024, 2, "smaps_rollup")
+
+
+def test_a_permission_denied_fd_read_recovers_before_the_child_is_reaped(
+    memory_proc_tree, monkeypatch
+):
+    root, child = memory_proc_tree
+    listdir = os.listdir
+    denied = []
+
+    def exit_before_listing(path):
+        if path == f"/proc/{child.name}/fd":
+            denied.append(path)
+            (child / "smaps_rollup").unlink()
+            (child / "status").write_text("State:\tZ (zombie)\n")
+            _write_proc_stat(child, int(root.name), state="Z")
+            raise PermissionError(errno.EACCES, "Permission denied", path)
+        return listdir(path)
+
+    monkeypatch.setattr(os, "listdir", exit_before_listing)
+    sample = read_process_tree_memory(int(root.name))
+
+    assert denied == [f"/proc/{child.name}/fd"]
+    assert sample == MemorySample(10 * 1024, 15 * 1024, 1, "smaps_rollup")
+
+
+def test_a_zombie_leader_with_live_threads_still_requires_accounting(memory_proc_tree):
+    root, child = memory_proc_tree
+    (child / "smaps_rollup").unlink()
+    (child / "status").write_text("State:\tZ (zombie)\nThreads:\t2\n")
+    _write_proc_stat(child, int(root.name), state="Z", threads=2)
+
+    sample = read_process_tree_memory(int(root.name))
+
+    assert sample is not None and sample.truncated
+
+
+def test_a_permission_denied_memory_retry_uses_the_remaining_budget(
+    memory_proc_tree, monkeypatch
+):
+    root, child = memory_proc_tree
+    listdir = os.listdir
+    budget = pool_module.SampleBudget(seconds=None, entries=100)
+    attempts = 0
+
+    def deny_at_budget_boundary(path):
+        nonlocal attempts
+        if path == f"/proc/{child.name}/fd":
+            attempts += 1
+            if attempts == 1:
+                # Leave enough for two identity reads, but not another tree walk.
+                assert budget.spend(budget.entries - 2)
+                raise PermissionError(errno.EACCES, "Permission denied", path)
+        return listdir(path)
+
+    monkeypatch.setattr(os, "listdir", deny_at_budget_boundary)
+    sample = read_process_tree_memory(int(root.name), budget=budget)
+
+    assert attempts == 1
+    assert sample is not None and sample.truncated
+    assert budget.exhausted
+    assert budget.exhausted_by == "entries"
 
 
 @needs_smaps
