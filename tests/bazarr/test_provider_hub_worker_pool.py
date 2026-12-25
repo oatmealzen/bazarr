@@ -805,7 +805,7 @@ def test_restart_after_drain_on_an_idle_worker_stops_it_at_once(make_pool):
 
 
 def test_a_secret_never_reaches_a_log_line_or_the_status(make_pool, caplog):
-    secret = "sk-live-9f8e7d6c5b4a39281706"
+    secret = "sk-live-9f8e7d6c5b4a39281706"  # pragma: allowlist secret
     caplog.set_level(logging.DEBUG)
     pool = make_pool(use_clock=False)
     pool.register(definition())
@@ -826,7 +826,7 @@ def test_a_secret_never_reaches_a_log_line_or_the_status(make_pool, caplog):
 
 
 def test_secrets_are_not_kept_in_the_definition_or_entry(make_pool):
-    secret = "sk-live-000011112222"
+    secret = "sk-live-000011112222"  # pragma: allowlist secret
     pool = make_pool()
     pool.register(definition())
     pool.run("tr", "echo", secrets={"k": secret})
@@ -2281,15 +2281,37 @@ def test_a_permission_denied_memory_read_gets_one_retry(
         sample = read_process_tree_memory(int(root.name), budget=budget)
 
     assert attempts == 2
-    assert sample is not None and sample.truncated is persistent
+    assert sample == MemorySample(30 * 1024, 45 * 1024, 2, "smaps_rollup", persistent)
     assert ("Worker memory sample recovered on retry" in caplog.text) == (
         not persistent
     )
     if persistent:
         assert budget.memory_issue is not None
         assert f"pid={child.name}, errno={errno.EACCES}" in budget.memory_issue
-    else:
-        assert sample == MemorySample(30 * 1024, 45 * 1024, 2, "smaps_rollup")
+
+
+def test_a_nondumpable_launcher_leaves_a_truncated_sample_with_readable_memory(
+    memory_proc_tree, monkeypatch
+):
+    root, _ = memory_proc_tree
+    (root / "smaps_rollup").unlink()
+    (root / "status").write_text("VmRSS: 15 kB\n")
+    listdir = os.listdir
+
+    def deny_launcher_fds(path):
+        if path == f"/proc/{root.name}/fd":
+            raise PermissionError(errno.EACCES, "Permission denied", path)
+        return listdir(path)
+
+    monkeypatch.setattr(os, "listdir", deny_launcher_fds)
+
+    assert read_process_tree_memory(int(root.name)) == MemorySample(
+        35 * 1024, 45 * 1024, 2, "status", truncated=True
+    )
+    # The pool explicitly excludes the trusted launcher from descriptor accounting.
+    assert read_process_tree_memory(int(root.name), skip_fds={int(root.name)}) == (
+        MemorySample(35 * 1024, 45 * 1024, 2, "status")
+    )
 
 
 def test_a_permission_denied_fd_read_recovers_before_the_child_is_reaped(
@@ -2622,7 +2644,7 @@ def test_a_caller_that_gets_its_result_finds_the_books_settled(make_pool, clock)
 # --------------------------------------------- failures are logged without their text
 
 
-SECRET_TEXT = "hunter2-very-secret-token"
+SECRET_TEXT = "hunter2-very-secret-token"  # pragma: allowlist secret
 
 
 def _assert_nothing_leaked(caplog):

@@ -1031,7 +1031,12 @@ def read_process_tree_memory(
                 return None  # the original root is gone
             try:
                 sample = _read_process_tree_memory_once(
-                    pid, root_start, max_processes, skip_fds, budget
+                    pid,
+                    root_start,
+                    max_processes,
+                    skip_fds,
+                    budget,
+                    retry_permissions=attempt == 0,
                 )
             except _ProcessTreeChanged as error:
                 interrupted = budget.memory_issue = str(error)
@@ -1057,7 +1062,13 @@ def read_process_tree_memory(
 
 
 def _read_process_tree_memory_once(
-    pid: int, root_start: int, max_processes: int, skip_fds, budget: SampleBudget
+    pid: int,
+    root_start: int,
+    max_processes: int,
+    skip_fds,
+    budget: SampleBudget,
+    *,
+    retry_permissions: bool,
 ) -> MemorySample | None:
     parents: dict[int, int] = {}
     members, truncated = _process_tree(pid, max_processes, budget, parents=parents)
@@ -1099,9 +1110,8 @@ def _read_process_tree_memory_once(
                     "unreadable /proc status",
                     member,
                     error,
-                    retry=isinstance(
-                        error, (FileNotFoundError, ProcessLookupError, PermissionError)
-                    ),
+                    retry=isinstance(error, (FileNotFoundError, ProcessLookupError))
+                    or (retry_permissions and isinstance(error, PermissionError)),
                 )
                 truncated = True
                 continue
@@ -1126,6 +1136,7 @@ def _read_process_tree_memory_once(
         exited.union(skip_fds) if exited else skip_fds,
         budget,
         retry_interrupted=True,
+        retry_permissions=retry_permissions,
     )
     if held:
         total += held
@@ -1534,6 +1545,7 @@ def memfd_usage(
     budget: "SampleBudget | None" = None,
     *,
     retry_interrupted: bool = False,
+    retry_permissions: bool = False,
 ) -> tuple[int, bool]:
     """Bytes held by memfds and ``/dev/shm`` files that processes have open: ``(bytes, incomplete)``.
 
@@ -1556,9 +1568,11 @@ def memfd_usage(
 
     Everything read is charged to ``budget`` (the sweep's shared allowance; one is made when none
     is given), and so is every record the pass keeps in its sets and dicts. When it runs out the
-    result is incomplete. In a tree sample (`retry_interrupted`), a missing or denied descriptor
-    directory or maps file asks for a fresh walk of the tree. Individual descriptor links can
-    also disappear when a still-running process closes a descriptor.
+    result is incomplete. In a tree sample (`retry_interrupted`), a missing descriptor directory
+    or maps file asks for a fresh walk of the tree. The first walk also retries access denials
+    (`retry_permissions`), since Linux can deny access while a process exits. On the final walk,
+    persistent denials mark the sample incomplete while preserving the readings that succeeded.
+    Individual descriptor links can disappear when a still-running process closes a descriptor.
     """
     if budget is None:
         budget = SampleBudget()
@@ -1594,7 +1608,7 @@ def memfd_usage(
                 "unreadable /proc fd directory",
                 pid,
                 error,
-                retry=retry_interrupted and isinstance(error, PermissionError),
+                retry=retry_permissions and isinstance(error, PermissionError),
             )
             continue
         for name in descriptors:
@@ -1612,7 +1626,7 @@ def memfd_usage(
                     "unreadable /proc fd link",
                     pid,
                     error,
-                    retry=retry_interrupted and isinstance(error, PermissionError),
+                    retry=retry_permissions and isinstance(error, PermissionError),
                 )
                 continue
             if not _holds_memory(target):
@@ -1628,7 +1642,7 @@ def memfd_usage(
                     "unreadable memory-backed fd stat",
                     pid,
                     error,
-                    retry=retry_interrupted and isinstance(error, PermissionError),
+                    retry=retry_permissions and isinstance(error, PermissionError),
                 )
                 continue
             if not stat.S_ISREG(info.st_mode):
@@ -1678,7 +1692,7 @@ def memfd_usage(
                     "unreadable /proc maps",
                     pid,
                     error,
-                    retry=retry_interrupted and isinstance(error, PermissionError),
+                    retry=retry_permissions and isinstance(error, PermissionError),
                 )
                 if budget.exhausted:
                     return total, True
